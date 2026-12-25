@@ -10,6 +10,7 @@ The landing page's changelog (`/changelog`) is built from this file: each releas
 ## Unreleased
 
 - `lunal-cli login`: Ctrl-C now always cleans up and exits.
+- Editor: text typed while a save is running is kept, Revert restores the saved file, and Undo doesn't leak between tasks.
 
 ## web 0.1.0-beta.37 - 2026-12-29
 
@@ -22,6 +23,7 @@ The landing page's changelog (`/changelog`) is built from this file: each releas
 - A Self-host license granted by hand in admin stays when an old order is refunded.
 - Saved work comes back even if the base branch moved while the task slept, and a failed snapshot leaves no temporary commits behind.
 - Large environment and sandbox setups save instead of failing, and oversized request bodies say what's too large.
+- Editor: text typed while a save is running is kept, Revert restores the saved file, and Undo doesn't leak between tasks.
 
 ## web 0.1.0-beta.36 - 2026-12-26
 
