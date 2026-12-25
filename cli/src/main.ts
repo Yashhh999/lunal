@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { claudeToken, running, runInTerminal, setRunning } from './terminal.js'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createInterface } from 'node:readline/promises'
 import { tmpdir } from 'node:os'
@@ -33,7 +34,7 @@ const AGENTS: Record<string, Agent> = {
     login: async () => {
       const output = await runInTerminal(tool('claude', '@anthropic-ai/claude-code'), ['setup-token'])
       const token = claudeToken(output)
-      if (!token) throw new Error('Claude Code didn’t print a token. Sign in with your Claude subscription when it asks.')
+      if (!token) throw new Error('Claude Code didn’t give a token. Sign in with your Claude subscription when it asks.')
       return token
     },
   },
@@ -229,9 +230,6 @@ const stopChild = async (child: ChildProcess | null): Promise<void> => {
   await closed
 }
 
-/** The agent's sign-in running now, stopped with this CLI. */
-let running: ChildProcess | null = null
-
 /**
  * Runs it in this terminal (its sign-in talks to you), failing on a non-zero
  * exit. With `until`, it's stopped as soon as that holds: the login is saved.
@@ -248,7 +246,7 @@ const run = (
       env: { ...process.env, ...env },
       cwd: options.cwd,
     })
-    running = child
+    setRunning(child)
     let settled = false
     let stopping = false
     let checkingUntil = false
@@ -258,7 +256,7 @@ const run = (
       if (settled) return
       settled = true
       if (watch) clearInterval(watch)
-      if (running === child) running = null
+      if (running === child) setRunning(null)
       fn()
     }
 
@@ -298,57 +296,6 @@ const run = (
       finish(() => (code === 0 ? resolve() : reject(new Error(`Sign-in didn’t finish (exit ${code}).`))))
     })
   })
-
-/**
- * Runs it in a terminal of its own (its sign-in screen needs one), showing
- * everything here, and returns what it printed. Through `script`, which every
- * macOS and Linux has.
- */
-const runInTerminal = ([command, ...pre]: string[], args: string[]) =>
-  new Promise<string>((resolve, reject) => {
-    if (process.platform === 'win32') {
-      return reject(new Error(`On Windows, run \`${[command, ...pre, ...args].join(' ')}\` yourself and paste the token it prints.`))
-    }
-    const full = [command!, ...pre, ...args]
-    const quoted = full.map((part) => `'${part.replace(/'/g, `'\\''`)}'`).join(' ')
-    const [bin, scriptArgs] =
-      process.platform === 'darwin' ? ['script', ['-q', '/dev/null', ...full]] : ['script', ['-q', '-e', '-c', quoted, '/dev/null']]
-    const child = spawn(bin, scriptArgs as string[], { stdio: ['inherit', 'pipe', 'inherit'] })
-    running = child
-    let output = ''
-    let settled = false
-
-    const finish = (fn: () => void) => {
-      if (settled) return
-      settled = true
-      if (running === child) running = null
-      fn()
-    }
-
-    child.stdout!.on('data', (chunk: Buffer) => {
-      process.stderr.write(chunk)
-      output += chunk.toString('utf8')
-    })
-    child.on('error', (err) => {
-      finish(() => reject(err))
-    })
-    child.on('close', (code) => {
-      finish(() => (code === 0 ? resolve(output) : reject(new Error(`Sign-in didn’t finish (exit ${code}).`))))
-    })
-  })
-
-/** The token in what `claude setup-token` printed: its screen's colors and line wraps taken out. */
-const claudeToken = (output: string) => {
-  // eslint-disable-next-line no-control-regex
-  const plain = output.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g, '')
-  const start = plain.lastIndexOf('sk-ant-oat')
-  if (start < 0) return null
-  // Spaces may come as cursor moves (taken out above), so the next line ("Store this token
-  // securely…") can run straight on from the token: cut where its words start, spaced or not.
-  const joined = plain.slice(start).replace(/\s+/g, '')
-  const end = joined.search(/Storethistoken/i)
-  return /^sk-ant-oat\d*-[\w-]{20,}/.exec(end < 0 ? joined : joined.slice(0, end))?.[0] ?? null
-}
 
 const readJson = async (file: string, missing: string) => {
   const text = await readFile(file, 'utf8').catch(() => {

@@ -18,6 +18,7 @@ export default defineConfig({
   test: {
     projects: [
       { resolve: { alias }, test: { name: 'shared', root: here('./shared'), environment: 'node' } },
+      { resolve: { alias }, test: { name: 'cli', root: here('./cli'), environment: 'node' } },
       {
         resolve: { alias },
         test: {
