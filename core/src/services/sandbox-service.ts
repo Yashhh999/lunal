@@ -329,8 +329,6 @@ const SHRINK_AFTER_MS = 5 * 60_000
  * idle, and that save needs time before the provider's own timer ends them.
  */
 export const RETIRE_MARGIN_MS = 20 * 60_000
-/** How often a sandbox kept up without a deadline (no keepAwake) records that it's in use. */
-const TOUCH_EVERY_MS = 60_000
 
 /**
  * For sandboxes that pause when idle: the deadline last set on the provider,
@@ -338,8 +336,6 @@ const TOUCH_EVERY_MS = 60_000
  * In-process only; after a restart the first call sets a fresh deadline.
  */
 const awake = new Map<string, { inflight: number; deadline: number; chain: Promise<unknown> }>()
-/** When each sandbox without keepAwake last recorded use. */
-const touched = new Map<string, number>()
 
 /**
  * Runs `fn` against a live sandbox, keeping it up for `busyMs` (how long `fn`
@@ -348,58 +344,79 @@ const touched = new Map<string, number>()
  * timeout; one that doesn't is paused or saved by Lunal then
  * (`retireIdleSandboxes`), and lives a margin longer for that. Without
  * keepAwake there's no deadline to move: its use is just recorded.
+ * `countsAsUse: false` is for cleanup's own calls, which must not reset the
+ * idle clock or look like an edit while a snapshot is being taken.
  */
-const whileAwake = async <T>(userId: string, live: Live, busyMs: number, fn: () => Promise<T>): Promise<T> => {
+const whileAwake = async <T>(
+  userId: string,
+  live: Live,
+  busyMs: number,
+  fn: () => Promise<T>,
+  options: { countsAsUse?: boolean } = {},
+): Promise<T> => {
   const { sandbox, provider, credentials, externalId, context } = live
   const keepAwake = provider.keepAwake
-  if (!keepAwake) {
-    // Nothing to extend, but its use counts: Lunal ends idle sandboxes by when they were last used.
-    if (Date.now() - (touched.get(sandbox.id) ?? 0) > TOUCH_EVERY_MS) {
-      touched.set(sandbox.id, Date.now())
-      await prisma.sandbox.updateMany({
-        where: { id: sandbox.id, status: { in: [...ACTIVE_STATUSES] } },
-        data: { lastActiveAt: new Date() },
-      })
-    }
-    return fn()
-  }
-
-  // One that doesn't pause on its own also needs room for Lunal to pause or save it once idle.
-  const idle = (await idleTimeoutMs(userId)) + (sandbox.pauseWhenIdle ? 0 : RETIRE_MARGIN_MS)
-  let entry = awake.get(sandbox.id)
-  if (!entry) awake.set(sandbox.id, (entry = { inflight: 0, deadline: 0, chain: Promise.resolve() }))
-  const state = entry
-  const setDeadline = (deadline: number) => {
-    state.deadline = deadline
-    const update = state.chain.then(() =>
-      providerCall(context, () => keepAwake(credentials, externalId, Math.max(60_000, deadline - Date.now()))),
-    )
-    state.chain = update.catch(() => {})
-    return update
-  }
-
-  state.inflight++
-  try {
-    const needed = Date.now() + busyMs + idle
-    if (state.deadline < needed) {
-      const extend = async () => {
-        await setDeadline(needed + AWAKE_SLACK_MS).catch((error: unknown) => {
-          // The next call retries rather than trusting a deadline that never landed.
-          state.deadline = 0
-          throw error
-        })
-        // Rides on the deadline refresh, so it's written about once a minute at most.
-        // Keeping it awake resumes it, so it's running again if it had paused.
-        await prisma.sandbox.updateMany({
+  // Durable activity: each real file save, terminal input or run is recorded so
+  // cleanup can tell an edit made during its snapshot from an untouched sandbox.
+  const touch = () =>
+    options.countsAsUse === false
+      ? Promise.resolve()
+      : prisma.sandbox.updateMany({
           where: { id: sandbox.id, status: { in: [...ACTIVE_STATUSES] } },
           data: { lastActiveAt: new Date(), status: 'RUNNING' },
         })
-      }
+
+  let entry = awake.get(sandbox.id)
+  if (!entry) awake.set(sandbox.id, (entry = { inflight: 0, deadline: 0, chain: Promise.resolve() }))
+  const state = entry
+  let idle = 0
+  const extendTo = (needed: number) => {
+    // Publish the deadline only once the provider has actually extended the hold, and
+    // never shorten one already set: a concurrent quicker call mustn't cut a longer call's hold.
+    const desired = needed + AWAKE_SLACK_MS
+    const update = state.chain.then(async () => {
+      if (!keepAwake || state.deadline >= needed) return
+      await providerCall(context, () => keepAwake(credentials, externalId, Math.max(60_000, desired - Date.now())))
+      state.deadline = desired
+    })
+    state.chain = update.catch(() => {})
+    return update
+  }
+  const shrinkToIdle = () => {
+    const update = state.chain.then(async () => {
+      if (!keepAwake || state.inflight > 0) return
+      const want = Date.now() + idle
+      if (state.deadline <= want + SHRINK_AFTER_MS) return
+      await providerCall(context, () => keepAwake(credentials, externalId, Math.max(60_000, want - Date.now())))
+      state.deadline = want
+    })
+    state.chain = update.catch(() => {})
+    return update
+  }
+  // Count every call as busy, including providers without keepAwake.
+  state.inflight++
+  try {
+    // Record use before any waiting so cleanup sees this call in its activity version.
+    await touch()
+    if (!keepAwake) return await fn()
+    // One that doesn't pause on its own also needs room for Lunal to pause or save it once idle.
+    idle = (await idleTimeoutMs(userId)) + (sandbox.pauseWhenIdle ? 0 : RETIRE_MARGIN_MS)
+    const needed = Date.now() + busyMs + idle
+    // Wait for any pending deadline update/shrink before deciding: its result may cover this call or
+    // leave a shorter hold this call must extend.
+    await state.chain
+    if (state.deadline < needed) {
       // Known up and not about to pause (the deadline set last is still ahead, and its daemon is
       // connected or the deadline outlasts this call): the provider hears about it meanwhile,
       // instead of the call waiting on it. Unknown (after a restart) or past: waits, as that may resume it.
       const ahead = state.deadline - Date.now()
       const upNow = ahead > 30_000 && (daemonStatus(sandbox.id).connected || ahead > busyMs + AWAKE_SLACK_MS)
+      const extend = () =>
+        extendTo(needed).catch((error: unknown) => {
+          // The next call retries rather than trusting a deadline that never landed.
+          state.deadline = 0
+          throw error
+        })
       if (upNow)
         void extend().catch((error: unknown) =>
           console.warn('[sandbox] keep awake', sandbox.id, error instanceof Error ? error.message : error),
@@ -409,9 +426,11 @@ const whileAwake = async <T>(userId: string, live: Live, busyMs: number, fn: () 
     return await fn()
   } finally {
     state.inflight--
-    const idleDeadline = Date.now() + idle
-    if (state.inflight === 0 && state.deadline > idleDeadline + SHRINK_AFTER_MS) {
-      void setDeadline(idleDeadline).catch(() => {})
+    if (keepAwake) {
+      const idleDeadline = Date.now() + idle
+      if (state.inflight === 0 && state.deadline > idleDeadline + SHRINK_AFTER_MS) {
+        void shrinkToIdle().catch(() => {})
+      }
     }
   }
 }
@@ -451,7 +470,6 @@ const syncOne = async (sandbox: Sandbox) => {
   })
   if (count && isTerminal(state)) {
     awake.delete(sandbox.id)
-    touched.delete(sandbox.id)
     disconnectDaemon(sandbox.id)
   }
 }
@@ -568,31 +586,55 @@ export const daemonSocketUrl = (base: string, path: string) => {
  * Runs `fn` against a live sandbox, keeping one that pauses when idle awake
  * for `busyMs` plus the idle timeout, and resuming it first if it's paused.
  */
-export const withSandboxAwake = async <T>(userId: string, id: string, busyMs: number, fn: () => Promise<T>) =>
-  whileAwake(userId, await resolveLive(userId, id), busyMs, fn)
+export const withSandboxAwake = async <T>(
+  userId: string,
+  id: string,
+  busyMs: number,
+  fn: () => Promise<T>,
+  options: { countsAsUse?: boolean } = {},
+) => whileAwake(userId, await resolveLive(userId, id), busyMs, fn, options)
+
+/** Frequent activity (terminal input, agent events) records use at most this often. */
+const TOUCHER_INTERVAL_MS = 1_000
 
 /**
  * For frequent activity (typing in a terminal): a function that counts as
  * use of the sandbox, so one that pauses when idle stays awake. Cheap to
- * call often: the provider hears about it about once a minute at most.
+ * call often: bursts record at most once a second, and never overlap.
  */
 export const sandboxToucher = async (userId: string, id: string) => {
   const live = await resolveLive(userId, id)
-  return () => void whileAwake(userId, live, 0, async () => {}).catch(() => {})
+  let last = 0
+  let pending = false
+  return () => {
+    if (pending || Date.now() - last < TOUCHER_INTERVAL_MS) return
+    last = Date.now()
+    pending = true
+    void whileAwake(userId, live, 0, async () => {})
+      .catch(() => {})
+      .finally(() => {
+        pending = false
+      })
+  }
 }
 
 /**
  * Runs one command through the provider's own API. Only for starting the
  * daemon: everything else goes through it.
  */
-export const execOnProvider = async (userId: string, id: string, input: ExecInput) => {
+export const execOnProvider = async (userId: string, id: string, input: ExecInput, options: { countsAsUse?: boolean } = {}) => {
   const live = await resolveLive(userId, id)
   const { provider, credentials, externalId, context, sandbox } = live
-  const result = await whileAwake(userId, live, input.timeoutMs, () =>
-    providerCall(context, () => provider.exec(credentials, externalId, input)),
+  const result = await whileAwake(
+    userId,
+    live,
+    input.timeoutMs,
+    () => providerCall(context, () => provider.exec(credentials, externalId, input)),
+    options,
   )
-  // Exec resumes a paused sandbox on most providers.
-  if (sandbox.status !== 'RUNNING') await setStatus(id, 'RUNNING')
+  // Exec resumes a paused sandbox on most providers. Cleanup's own exec calls leave the
+  // recorded status alone, so a failed cleanup doesn't turn a STOPPED sandbox into RUNNING.
+  if (options.countsAsUse !== false && sandbox.status !== 'RUNNING') await setStatus(id, 'RUNNING')
   return result
 }
 
@@ -608,16 +650,47 @@ export const pauseOnProvider = async (userId: string, sandbox: Sandbox) => {
   const provider = requireProvider(sandbox.provider)
   if (!provider.pause || !sandbox.externalId) return false
   const credential = await getCredential(userId, sandbox.credentialId)
-  await providerCall({ provider, credentialId: credential.id }, () => provider.pause!(revealCredentials(credential), sandbox.externalId!))
+  const context = { provider, credentialId: credential.id }
+  await providerCall(context, () => provider.pause!(revealCredentials(credential), sandbox.externalId!))
+  // A call or edit that arrived while pausing must not run against a paused VM:
+  // resume it and let the next idle sweep pause it again.
+  const resume = async () => {
+    const keepAwake = provider.keepAwake
+    if (!keepAwake) return false
+    const idle = (await idleTimeoutMs(userId)) + (sandbox.pauseWhenIdle ? 0 : RETIRE_MARGIN_MS)
+    const pending = awake.get(sandbox.id)?.deadline ?? 0
+    const resumeMs = Math.max(60_000, idle, pending - Date.now())
+    const resumed = await providerCall(context, () => keepAwake(revealCredentials(credential), sandbox.externalId!, resumeMs)).then(
+      () => true,
+      () => false,
+    )
+    if (!resumed) return false
+    const deadline = Date.now() + resumeMs
+    const current = awake.get(sandbox.id)
+    if (current) current.deadline = deadline
+    else awake.set(sandbox.id, { inflight: 0, deadline, chain: Promise.resolve() })
+    return true
+  }
+  const latest = await prisma.sandbox.findUnique({ where: { id: sandbox.id }, select: { lastActiveAt: true } })
+  const active = (awake.get(sandbox.id)?.inflight ?? 0) > 0 || (latest && latest.lastActiveAt.getTime() !== sandbox.lastActiveAt.getTime())
+  if (active && (await resume())) return false
+  // Guard the STOPPED transition on the observed activity version: a call arriving
+  // while the pause ran bumps lastActiveAt and we resume it above.
+  const { count } = await prisma.sandbox.updateMany({
+    where: { id: sandbox.id, status: 'RUNNING', lastActiveAt: sandbox.lastActiveAt },
+    data: { status: 'STOPPED' },
+  })
+  if (!count) {
+    await resume()
+    return false
+  }
   // Forget its deadline, so the next call resumes it.
   awake.delete(sandbox.id)
-  await prisma.sandbox.updateMany({ where: { id: sandbox.id, status: 'RUNNING' }, data: { status: 'STOPPED' } })
   return true
 }
 
 export const destroyOnProvider = async (userId: string, sandbox: Sandbox) => {
   awake.delete(sandbox.id)
-  touched.delete(sandbox.id)
   disconnectDaemon(sandbox.id)
   if (!sandbox.externalId) return
   // A provider Lunal no longer offers can't be reached: the sandbox is only marked ended here.
