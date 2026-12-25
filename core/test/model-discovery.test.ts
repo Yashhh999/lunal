@@ -78,11 +78,23 @@ describe('discoverModels', () => {
     expect(db.providerCredential.update).not.toHaveBeenCalled()
   })
 
-  test('without a sandbox key, starts nothing', async () => {
+  test('without a sandbox key, starts nothing and keeps the cooldown clear', async () => {
     db.providerCredential.findMany.mockResolvedValue([])
     const { discoverModels } = await load()
     await discoverModels(key('k1'))
     expect(createSandbox).not.toHaveBeenCalled()
+    // Adding a provider right after works on the very next listing.
+    db.providerCredential.findMany.mockResolvedValue([{ id: 'sb1' }])
+    await discoverModels(key('k1'))
+    expect(calls).toEqual(['create', 'install', 'discover', 'destroy'])
+  })
+
+  test('a failed attempt that started a sandbox still waits six hours', async () => {
+    callSandbox.mockRejectedValue(new Error('boom'))
+    const { discoverModels } = await load()
+    await discoverModels(key('k1'))
+    await discoverModels(key('k1'))
+    expect(createSandbox).toHaveBeenCalledTimes(1)
   })
 
   test('skips agents that list models themselves, and keys that aren’t valid', async () => {
