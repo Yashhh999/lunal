@@ -21,6 +21,7 @@ The landing page's changelog (`/changelog`) is built from this file: each releas
 - Idle sandboxes keep edits made while they are being saved, running tasks aren't paused mid-sweep, and stopping an idle desktop no longer wakes its sandbox.
 - A Self-host license granted by hand in admin stays when an old order is refunded.
 - Large environment and sandbox setups save instead of failing, and oversized request bodies say what's too large.
+- Editor: text typed while a save is running is kept, Revert restores the saved file, and Undo doesn't leak between tasks.
 - Previews preserve the original size of cached pages and return exactly the bytes requested for part of a page.
 
 ## web 0.1.0-beta.33 - 2026-12-24

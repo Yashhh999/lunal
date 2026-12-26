@@ -1,4 +1,3 @@
-import { createServer } from 'node:http'
 import express from 'express'
 import { describe, expect, test } from 'vitest'
 import { bodyLimitFor, CONFIG_LIMIT, FILE_LIMIT, PROMPT_LIMIT } from '../src/middleware/body-limit.ts'

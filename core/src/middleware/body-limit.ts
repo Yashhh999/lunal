@@ -15,8 +15,8 @@ export const CONFIG_LIMIT = '150mb'
 
 /** The body limit for a request under `/api`, or null for the default. */
 export const bodyLimitFor = (req: Pick<Request, 'method' | 'path'>): string | null => {
-  if (req.method === 'PUT' && /^\/tasks\/[^/]+\/files\/content$/.test(req.path)) return FILE_LIMIT
-  if (req.method === 'POST' && /^\/tasks(\/[^/]+\/messages)?\/?$/.test(req.path)) return PROMPT_LIMIT
-  if (/^\/(environments|sandboxes)(\/|$)/.test(req.path)) return CONFIG_LIMIT
+  if (req.method === 'PUT' && /^\/tasks\/[^/]+\/files\/content$/i.test(req.path)) return FILE_LIMIT
+  if (req.method === 'POST' && /^\/tasks(\/[^/]+\/messages)?\/?$/i.test(req.path)) return PROMPT_LIMIT
+  if (/^\/(environments|sandboxes)(\/|$)/i.test(req.path)) return CONFIG_LIMIT
   return null
 }

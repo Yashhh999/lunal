@@ -1,8 +1,9 @@
 import { DiffEditor } from '@monaco-editor/react'
 import CodeSkeleton from '@/components/tasks/CodeSkeleton'
 import { useTheme } from 'next-themes'
-import { useEffect, useId, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { addCommands, letGo, publishStatus, useViewOptions } from '@/lib/editorCommands'
+import { diffModelPaths } from '@/lib/editorDraft'
 import { setActiveEditor } from '@/lib/editorState'
 import { EDITOR_OPTIONS, languageFor, monaco } from '@/lib/monaco'
 
@@ -11,8 +12,12 @@ import { EDITOR_OPTIONS, languageFor, monaco } from '@/lib/monaco'
  * the new one on the right, editable unless `readOnly`. Default export so it
  * can be lazy-loaded.
  */
+let nextViewId = 0
+
 export default function DiffCodeEditor({
+  taskId,
   path,
+  side,
   original,
   modified,
   readOnly,
@@ -21,9 +26,12 @@ export default function DiffCodeEditor({
   onChange,
   onSave,
 }: {
+  taskId: string
   path: string
+  /** Which diff view: working tree and staged of the same file are separate models. */
+  side: string
   original: string
-  /** The right side as saved; edits come back through onChange. */
+  /** The right side as shown (live draft while editing, else saved); edits come back through onChange. */
   modified: string
   readOnly: boolean
   sideBySide: boolean
@@ -33,13 +41,14 @@ export default function DiffCodeEditor({
 }) {
   const { resolvedTheme } = useTheme()
   const view = useViewOptions()
-  const id = useId()
   const editorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null)
-  // Monaco binds these once; keep them pointing at the latest handlers.
+  // Unique per mount: a remounted editor never reuses models an earlier mount's delayed dispose still owns.
+  const [viewId] = useState(() => String(++nextViewId))
+  // Monaco binds these once; update during render so a child model update in the same commit sees the latest handler.
   const handlers = useRef({ onChange, onSave })
-  useEffect(() => {
-    handlers.current = { onChange, onSave }
-  }, [onChange, onSave])
+  handlers.current.onChange = onChange
+  handlers.current.onSave = onSave
+  const models = useMemo(() => diffModelPaths(taskId, path, side, viewId), [taskId, path, side, viewId])
 
   useEffect(() => {
     const right = editorRef.current?.getModifiedEditor()
@@ -86,8 +95,8 @@ export default function DiffCodeEditor({
       original={original}
       modified={modified}
       language={languageFor(path)}
-      originalModelPath={`diff-original://${id}/${path}`}
-      modifiedModelPath={`diff-modified://${id}/${path}`}
+      originalModelPath={models.original}
+      modifiedModelPath={models.modified}
       keepCurrentOriginalModel
       keepCurrentModifiedModel
       theme={resolvedTheme === 'dark' ? 'lunal-dark' : 'lunal-light'}
