@@ -34,7 +34,8 @@ export const changeUser = async (id: string, change: UserChange) => {
   await prisma.user.update({
     where: { id },
     data: {
-      ...(change.license !== undefined && { selfHostLicensedAt: change.license ? new Date() : null }),
+      // Clear the paid order too: a later refund of that order must not revoke an admin-granted license.
+      ...(change.license !== undefined && { selfHostLicensedAt: change.license ? new Date() : null, selfHostOrderId: null }),
       ...(change.role && { role: change.role }),
       ...(change.blocked !== undefined && { blocked: change.blocked }),
       ...(change.resetOnboarding && { onboardedAt: null, heardFrom: null }),

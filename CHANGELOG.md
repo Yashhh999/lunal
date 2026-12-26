@@ -19,6 +19,7 @@ The landing page's changelog (`/changelog`) is built from this file: each releas
 - Blaxel sandboxes stay awake for as long as they were last asked to.
 - Saved work comes back even if the base branch moved while the task slept, and a failed snapshot leaves no temporary commits behind.
 - Idle sandboxes keep edits made while they are being saved, running tasks aren't paused mid-sweep, and stopping an idle desktop no longer wakes its sandbox.
+- A Self-host license granted by hand in admin stays when an old order is refunded.
 - Previews preserve the original size of cached pages and return exactly the bytes requested for part of a page.
 
 ## web 0.1.0-beta.33 - 2026-12-24
