@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   calls: 0,
   timeouts: [] as number[],
   latestActiveAt: null as Date | null,
+  liveGate: null as Promise<void> | null,
   updates: [] as unknown[],
 }))
 
@@ -20,14 +21,17 @@ vi.mock('../src/lib/prisma.js', () => ({
   prisma: {
     user: { findUniqueOrThrow: async () => ({ sandboxIdleMinutes: 15 }) },
     sandbox: {
-      findFirst: async ({ where }: { where: { id: string } }) => ({
-        id: where.id,
-        userId: 'u1',
-        credentialId: 'k1',
-        provider: 'fake',
-        externalId: 'box',
-        status: 'RUNNING',
-      }),
+      findFirst: async ({ where }: { where: { id: string } }) => {
+        if (state.liveGate) await state.liveGate
+        return {
+          id: where.id,
+          userId: 'u1',
+          credentialId: 'k1',
+          provider: 'fake',
+          externalId: 'box',
+          status: 'RUNNING',
+        }
+      },
       findUnique: async () => ({ lastActiveAt: state.latestActiveAt ?? new Date() }),
       updateMany: async (args: unknown) => {
         state.updates.push(args)
@@ -67,6 +71,7 @@ beforeEach(() => {
   state.keepAwake = undefined
   state.pause = undefined
   state.latestActiveAt = null
+  state.liveGate = null
 })
 
 const activeUpdates = () => state.updates.filter((args) => (args as { data: { lastActiveAt?: Date } }).data.lastActiveAt instanceof Date)
@@ -140,6 +145,22 @@ describe('withSandboxAwake activity', () => {
     await Promise.all([slow, quick])
   })
 
+  test('withSandboxAwake is busy and records use before resolving the live sandbox', async () => {
+    let releaseLive!: () => void
+    state.liveGate = new Promise<void>((resolve) => (releaseLive = resolve))
+    let ran = false
+    const call = withSandboxAwake('u1', 's12', 1_000, async () => {
+      ran = true
+    })
+    expect(isSandboxBusy('s12')).toBe(true)
+    await vi.waitFor(() => expect(activeUpdates()).toHaveLength(1))
+    expect(ran).toBe(false)
+    releaseLive()
+    await call
+    expect(ran).toBe(true)
+    expect(isSandboxBusy('s12')).toBe(false)
+  })
+
   test('a concurrent call extends again after a pending idle shrink instead of trusting the old deadline', async () => {
     const resolvers: (() => void)[] = []
     state.keepAwake = () => new Promise<void>((resolve) => resolvers.push(resolve))
@@ -175,6 +196,33 @@ describe('withSandboxAwake activity', () => {
     } as never
     await expect(pauseOnProvider('u1', sandbox)).resolves.toBe(false)
     expect(state.calls).toBe(1)
+  })
+
+  test('a call arriving during pause waits behind the pause and runs after resume', async () => {
+    let releasePause!: () => void
+    state.keepAwake = async () => {}
+    state.pause = () => new Promise<void>((resolve) => (releasePause = resolve))
+    const active = new Date(Date.now())
+    state.latestActiveAt = active
+    const sandbox = {
+      id: 's11',
+      credentialId: 'k1',
+      provider: 'fake',
+      externalId: 'box',
+      lastActiveAt: active,
+    } as never
+    const pausing = pauseOnProvider('u1', sandbox)
+    await vi.waitFor(() => expect(releasePause).toBeDefined())
+    let ran = false
+    const call = withSandboxAwake('u1', 's11', 1_000, async () => {
+      ran = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(ran).toBe(false)
+    releasePause()
+    await Promise.all([pausing, call])
+    expect(ran).toBe(true)
+    expect(state.calls).toBeGreaterThanOrEqual(2) // resumed, then extended for the waiting call
   })
 
   test('pauseOnProvider marks a quiet sandbox stopped', async () => {

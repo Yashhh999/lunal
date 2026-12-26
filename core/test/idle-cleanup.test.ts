@@ -31,6 +31,18 @@ vi.mock('../src/lib/prisma.js', () => ({
             if (where.pauseWhenIdle !== undefined && row.pauseWhenIdle !== where.pauseWhenIdle) return false
             const statuses = where.status?.in ?? (Array.isArray(where.status) ? where.status : where.status ? [where.status] : null)
             if (statuses && !statuses.includes(row.status)) return false
+            if (
+              where.OR &&
+              !where.OR.some(
+                (part: any) =>
+                  (part.pauseWhenIdle === undefined || row.pauseWhenIdle === part.pauseWhenIdle) &&
+                  (part.status === undefined || row.status === part.status),
+              )
+            )
+              return false
+            if (where.tasks?.none && db.tasks.some((task) => task.sandboxId === row.id && task.status === where.tasks.none.status))
+              return false
+            if (where.tasks?.some && !db.tasks.some((task) => task.sandboxId === row.id)) return false
             return true
           })
           .map((row) => ({ ...row })),
@@ -105,7 +117,7 @@ vi.mock('../src/services/snapshot-service.js', () => ({
 }))
 vi.mock('../src/services/terminal-resume.js', () => ({ captureTerminals: async () => null }))
 
-const row = (id: string, provider = 'fake') => ({
+const row = (id: string, provider = 'fake', overrides: Record<string, unknown> = {}) => ({
   id,
   userId: 'u1',
   credentialId: 'k1',
@@ -116,6 +128,7 @@ const row = (id: string, provider = 'fake') => ({
   repoPath: '/home/user',
   lastActiveAt: OLD,
   user: { sandboxIdleMinutes: 15, sandboxDeleteDays: 7 },
+  ...overrides,
 })
 
 beforeEach(() => {
@@ -136,6 +149,10 @@ afterEach(() => vi.restoreAllMocks())
 describe('idle sandbox cleanup', () => {
   test('does not pause a sandbox used since the sweep started', async () => {
     db.rows = [row('s1'), row('s2')]
+    db.tasks = [
+      { id: 't1', sandboxId: 's1', status: 'IDLE' },
+      { id: 't2', sandboxId: 's2', status: 'IDLE' },
+    ]
     db.bumpOnFind = true // an edit lands between the candidate query and the re-check
     const { retireIdleSandboxes } = await import('../src/services/sandbox-cleanup.ts')
     await retireIdleSandboxes()
@@ -144,7 +161,10 @@ describe('idle sandbox cleanup', () => {
 
   test('does not pause a sandbox with a running task', async () => {
     db.rows = [row('s1'), row('s2')]
-    db.tasks = [{ id: 't1', sandboxId: 's1', status: 'RUNNING' }]
+    db.tasks = [
+      { id: 't1', sandboxId: 's1', status: 'RUNNING' },
+      { id: 't2', sandboxId: 's2', status: 'IDLE' },
+    ]
     const { retireIdleSandboxes } = await import('../src/services/sandbox-cleanup.ts')
     await retireIdleSandboxes()
     expect(db.paused).toEqual(['s2'])
@@ -152,6 +172,10 @@ describe('idle sandbox cleanup', () => {
 
   test('does not pause a sandbox whose task started mid-sweep', async () => {
     db.rows = [row('s1'), row('s2')]
+    db.tasks = [
+      { id: 't1', sandboxId: 's1', status: 'IDLE' },
+      { id: 't2', sandboxId: 's2', status: 'IDLE' },
+    ]
     db.startTaskOnFind = true
     const { retireIdleSandboxes } = await import('../src/services/sandbox-cleanup.ts')
     await retireIdleSandboxes()
@@ -160,24 +184,28 @@ describe('idle sandbox cleanup', () => {
 
   test('a removed provider does not stop the sweep', async () => {
     db.rows = [row('s1', 'removed'), row('s2')]
+    db.tasks = [
+      { id: 't1', sandboxId: 's1', status: 'IDLE' },
+      { id: 't2', sandboxId: 's2', status: 'IDLE' },
+    ]
     const { retireIdleSandboxes } = await import('../src/services/sandbox-cleanup.ts')
     await retireIdleSandboxes()
     expect(db.paused).toEqual(['s2'])
   })
 
   test('an edit during its snapshot keeps the sandbox', async () => {
-    db.rows = [row('s1')]
+    db.rows = [row('s1', 'fake', { status: 'STOPPED' })]
     db.tasks = [{ id: 't1', sandboxId: 's1', status: 'IDLE' }]
     db.bumpOnSnapshot = true
     const { deleteStaleSandboxes } = await import('../src/services/sandbox-cleanup.ts')
     await deleteStaleSandboxes()
     expect(db.snapshots).toBe(1)
     expect(db.destroyed).toEqual([])
-    expect(db.rows[0]!.status).toBe('RUNNING')
+    expect(db.rows[0]!.status).toBe('STOPPED')
   })
 
   test('an untouched idle sandbox is still saved and deleted', async () => {
-    db.rows = [row('s1')]
+    db.rows = [row('s1', 'fake', { status: 'STOPPED' })]
     db.tasks = [{ id: 't1', sandboxId: 's1', status: 'IDLE' }]
     const { deleteStaleSandboxes } = await import('../src/services/sandbox-cleanup.ts')
     await deleteStaleSandboxes()
