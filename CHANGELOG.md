@@ -10,6 +10,7 @@ The landing page's changelog (`/changelog`) is built from this file: each releas
 ## Unreleased
 
 - `lunal-cli login`: Ctrl-C now always cleans up and exits.
+- Web: optional Stash and Tag messages can be empty, the snapshot banner shows, sign-in honours the website's redirect, environment variables can be cleared, and a steer that doesn't reach the agent goes back in the box.
 
 ## web 0.1.0-beta.39 - 2026-12-30
 
